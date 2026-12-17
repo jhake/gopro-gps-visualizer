@@ -21,9 +21,9 @@ mkdirSync(dirname(out), { recursive: true });
 const tmp = join(tmpdir(), `fixture-${process.pid}.mp4`);
 execFileSync('ffmpeg', [
   '-y', '-loglevel', 'error',
-  '-f', 'lavfi', '-i', `testsrc2=size=1280x720:rate=30:duration=${seconds}`,
+  '-f', 'lavfi', '-i', `gradients=size=1280x720:rate=30:duration=${seconds}:c0=0xa9c2d8:c1=0x56664a:c2=0x2b3326:nb_colors=3:x0=640:y0=0:x1=640:y1=720:speed=0.00001`,
   '-f', 'lavfi', '-i', `sine=frequency=220:duration=${seconds}`,
-  '-vf', "drawtext=text='%{pts\\:hms}':x=40:y=40:fontsize=48:fontcolor=white:box=1:boxcolor=black@0.5",
+  '-vf', "noise=alls=10:allf=t,drawtext=text='TEST CLIP %{pts\\:hms}':x=(w-tw)/2:y=h*0.42:fontsize=28:fontcolor=white@0.5",
   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30', '-pix_fmt', 'yuv420p',
   '-c:a', 'aac', '-b:a', '64k', '-shortest',
   tmp,
