@@ -44,8 +44,8 @@ export function EmptyState() {
           <span className="muted">See where it went.</span>
         </h1>
         <p className="lede">
-          Plays GoPro MP4s with the GPS and motion data they carry: speed, altitude, grade, heading and g-force, drawn
-          over the video and on a live map.
+          Plays GoPro MP4s with the GPS data they carry: where you were, the local time there and the route on a live
+          map. Drop a whole trip at once and the clips play back to back, like a dashcam.
         </p>
         <div className="empty__cta">
           <OpenButton label="Choose video files" primary />
@@ -63,6 +63,10 @@ export function EmptyState() {
           <li>
             <strong>Big files are fine</strong>
             <span>Only the metadata is read; 4&nbsp;GB chapters open in seconds.</span>
+          </li>
+          <li>
+            <strong>Weak GPS handled</strong>
+            <span>Bad fixes from inside cars and buildings are dropped, not drawn.</span>
           </li>
         </ul>
       </div>

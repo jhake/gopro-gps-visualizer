@@ -1,13 +1,15 @@
 import type { Sample } from '../../lib/sample';
-import { fmtClock, fmtCoord, fmtDate, fmtDistance, fmtTime, type UnitSet } from '../../lib/units';
+import { fmtClock, fmtCoord, fmtDate, fmtDistance, fmtOffset, fmtTime, zoneCity, type UnitSet } from '../../lib/units';
 
-export function Clock({ s, utc }: { s: Sample | null; utc: boolean }) {
-  const ms = s?.utc ?? NaN;
+/** Wall-clock time of the frame, in the zone the user picked (by default where it was filmed). */
+export function Clock({ ms, zone, camera }: { ms: number; zone?: string; camera?: boolean }) {
+  if (!Number.isFinite(ms)) return null;
   return (
     <div className="w-clock">
-      <div className="w-clock__time">{fmtClock(ms, utc)}</div>
+      <div className="w-clock__time">{fmtClock(ms, zone)}</div>
       <div className="w-label">
-        {fmtDate(ms, utc) || 'No GPS time'} · {utc ? 'UTC' : 'Local'}
+        {fmtDate(ms, zone)} · {zone === 'UTC' ? 'UTC' : `${zoneCity(zone)} ${fmtOffset(ms, zone)}`}
+        {camera && ' · camera clock'}
       </div>
     </div>
   );

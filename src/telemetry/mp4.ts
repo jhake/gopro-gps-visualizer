@@ -96,6 +96,8 @@ export interface MovieInfo {
   /** HiLight tags, seconds. */
   highlights: number[];
   firmware: string;
+  /** Camera clock at creation (mvhd), ms since epoch, or NaN. */
+  created: number;
 }
 
 /** Locates top-level boxes by reading only their headers. */
@@ -257,9 +259,13 @@ export async function readMovie(src: ByteSource): Promise<MovieInfo> {
   const moov: BoxRef = { type: 'moov', start: 0, length: bytes.byteLength };
 
   let duration = 0;
+  let created = NaN;
   const mvhd = child(v, moov, 'mvhd');
   if (mvhd) {
     const ver = v.getUint8(mvhd.start);
+    // Seconds since 1904-01-01.
+    const secs = ver === 1 ? u64(v, mvhd.start + 4) : v.getUint32(mvhd.start + 4);
+    if (secs > 0) created = (secs - 2082844800) * 1000;
     const ts = ver === 1 ? v.getUint32(mvhd.start + 20) : v.getUint32(mvhd.start + 12);
     const d = ver === 1 ? u64(v, mvhd.start + 24) : v.getUint32(mvhd.start + 16);
     duration = ts ? d / ts : 0;
@@ -276,7 +282,7 @@ export async function readMovie(src: ByteSource): Promise<MovieInfo> {
   const highlights = udta ? parseHighlights(v, udta) : [];
   const firmware = udta ? parseFirmware(v, udta) : '';
 
-  return { duration, tracks, highlights, firmware };
+  return { duration, tracks, highlights, firmware, created };
 }
 
 /** Reads every sample of a track, a few at a time. */

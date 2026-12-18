@@ -41,6 +41,7 @@ export async function extractTelemetry(src: ByteSource, opts: ExtractOptions = {
     video,
     highlights: movie.highlights,
     firmware: movie.firmware,
+    created: movie.created,
     geoid,
   });
 }

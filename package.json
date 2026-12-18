@@ -14,6 +14,7 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource/barlow": "^5.3.1",
     "@fontsource/barlow-condensed": "^5.3.1",
+    "@photostructure/tz-lookup": "^11.8.0",
     "maplibre-gl": "^5.24.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

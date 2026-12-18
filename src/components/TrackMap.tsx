@@ -1,12 +1,19 @@
-import maplibregl, { type ExpressionSpecification, type GeoJSONSource, type LngLatBoundsLike } from 'maplibre-gl';
+import maplibregl, {
+  type ExpressionSpecification,
+  type GeoJSONSource,
+  type LayerSpecification,
+  type LngLatBoundsLike,
+  type StyleSpecification,
+} from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Feature, FeatureCollection } from 'geojson';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ELEV_RAMP, GRADE_RAMP, SPEED_RAMP, rampColor } from '../lib/colors';
-import { DEM_TILES, MAP_STYLES } from '../lib/mapStyles';
-import { sampleAt } from '../lib/sample';
+import { DEM_TILES, MAP_STYLES, loadBaseStyle, type MapStyleId } from '../lib/mapStyles';
+import { bisect, sampleAt } from '../lib/sample';
+import { whereAt } from '../lib/where';
 import { usePlayback } from '../state/playback';
-import { useApp, useTelemetry, type MapStyleId, type TrackColor } from '../state/store';
+import { useApp, useTelemetry, type TrackColor } from '../state/store';
 import { angleDiff } from '../telemetry/geo';
 import type { Telemetry } from '../telemetry/types';
 import { Icon } from './Icons';
@@ -59,19 +66,91 @@ function gradientFor(tel: Telemetry, mode: TrackColor, accent: string): Expressi
 
 function veilFor(p: number, dark: boolean): ExpressionSpecification {
   const clear = 'rgba(0,0,0,0)';
-  const dim = dark ? 'rgba(10,10,12,0.62)' : 'rgba(255,255,255,0.62)';
+  const dim = dark ? 'rgba(10,10,12,0.5)' : 'rgba(255,255,255,0.55)';
   return ['step', ['line-progress'], clear, Math.min(0.999999, Math.max(0.000001, p)), dim];
 }
 
-function setBase(map: maplibregl.Map, id: MapStyleId) {
-  const s = MAP_STYLES[id];
-  if (map.getLayer('base')) map.removeLayer('base');
-  if (map.getSource('base')) map.removeSource('base');
-  map.addSource('base', { type: 'raster', tiles: s.tiles, tileSize: 256, maxzoom: s.maxzoom, attribution: s.attribution });
-  map.addLayer({ id: 'base', type: 'raster', source: 'base', paint: s.paint ?? {} }, map.getLayer('hillshade') ? 'hillshade' : 'track-casing');
-  map.setPaintProperty('bg', 'background-color', s.dark ? '#0c0d0f' : '#e9e9e5');
-  map.setPaintProperty('track-casing', 'line-color', s.dark ? '#000000' : '#ffffff');
+/**
+ * Splits a track into separate lines wherever the GPS dropped out for a
+ * while, so gaps are not drawn as straight lines across the map.
+ */
+function trackLines(tel: Telemetry, step = 1): number[][][] {
+  const g = tel.gps!;
+  const lines: number[][][] = [];
+  let cur: number[][] = [];
+  for (let i = 0; i < g.t.length; i += step) {
+    if (cur.length && g.t[i] - g.t[Math.max(0, i - step)] > 20) {
+      if (cur.length > 1) lines.push(cur);
+      cur = [];
+    }
+    cur.push([g.lon[i], g.lat[i]]);
+  }
+  if (cur.length > 1) lines.push(cur);
+  return lines;
 }
+
+/** Adds the route layers to a base style: lines under the labels, markers on top. */
+function withOverlay(base: StyleSpecification, mini: boolean, dark: boolean): StyleSpecification {
+  const style = { ...base, sources: { ...base.sources }, layers: [...base.layers] };
+  style.sources.trip = { type: 'geojson', data: EMPTY_FC };
+  style.sources.track = { type: 'geojson', data: EMPTY_LINE, lineMetrics: true };
+  style.sources.points = { type: 'geojson', data: EMPTY_FC };
+  const w = (a: number, b: number): ExpressionSpecification | number => (mini ? b * 0.75 : ['interpolate', ['linear'], ['zoom'], 8, a, 16, b]);
+  const lines: LayerSpecification[] = [
+    {
+      id: 'trip-line',
+      type: 'line',
+      source: 'trip',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': dark ? 'rgba(235,235,230,0.38)' : 'rgba(20,20,24,0.38)',
+        'line-width': w(1.5, 3.5),
+        'line-dasharray': [1.5, 1.5],
+      },
+    },
+    {
+      id: 'track-casing',
+      type: 'line',
+      source: 'track',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': dark ? '#000000' : '#ffffff', 'line-opacity': 0.6, 'line-width': w(5, 10) },
+    },
+    {
+      id: 'track',
+      type: 'line',
+      source: 'track',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-width': w(2.5, 5.5), 'line-gradient': ['interpolate', ['linear'], ['line-progress'], 0, '#D4FF3A', 1, '#D4FF3A'] },
+    },
+    {
+      id: 'track-veil',
+      type: 'line',
+      source: 'track',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-width': w(3, 6.5), 'line-gradient': veilFor(0, dark) },
+    },
+  ];
+  const firstSymbol = style.layers.findIndex((l) => l.type === 'symbol');
+  style.layers.splice(firstSymbol < 0 ? style.layers.length : firstSymbol, 0, ...lines);
+  style.layers.push({
+    id: 'points',
+    type: 'circle',
+    source: 'points',
+    paint: {
+      'circle-radius': ['match', ['get', 'kind'], 'start', 5, 'end', 5, 4],
+      'circle-color': ['match', ['get', 'kind'], 'start', '#ffffff', 'end', '#0c0d0f', '#ffffff'],
+      'circle-stroke-width': 2,
+      'circle-stroke-color': ['match', ['get', 'kind'], 'end', '#ffffff', 'hl', '#0c0d0f', '#0c0d0f'],
+    },
+  });
+  return style;
+}
+
+const BARE: StyleSpecification = {
+  version: 8,
+  sources: {},
+  layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#0c0d0f' } }],
+};
 
 function boundsOf(tel: Telemetry): LngLatBoundsLike | null {
   const b = tel.summary.bounds;
@@ -86,8 +165,12 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
   const el = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markerRef = useRef<maplibregl.Marker | null>(null);
-  const [ready, setReady] = useState(false);
+  /** Bumped every time a style finishes loading; overlay effects re-run on it. */
+  const [epoch, setEpoch] = useState(0);
+  const [styleError, setStyleError] = useState(false);
   const tel = useTelemetry();
+  const files = useApp((s) => s.files);
+  const activeId = useApp((s) => s.activeId);
   const mapStyle = useApp((s) => s.mapStyle);
   const trackColor = useApp((s) => s.trackColor);
   const accent = useApp((s) => s.accent);
@@ -99,17 +182,14 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
   const cam = useRef({ bearing: 0, zoom: 16, t: -1 });
   const mini = variant === 'mini';
   const dark = MAP_STYLES[mapStyle].dark;
+  const ready = epoch > 0;
 
   // Create the map once.
   useEffect(() => {
     if (!el.current) return;
     const map = new maplibregl.Map({
       container: el.current,
-      style: {
-        version: 8,
-        sources: {},
-        layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#0c0d0f' } }],
-      },
+      style: BARE,
       center: [0, 20],
       zoom: 1.5,
       attributionControl: mini ? false : { compact: true },
@@ -126,47 +206,33 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
     markerEl.innerHTML = '<div class="pos-marker__cone"></div><div class="pos-marker__dot"></div>';
     markerRef.current = new maplibregl.Marker({ element: markerEl, rotationAlignment: 'map', pitchAlignment: 'map' });
 
-    map.on('load', () => {
-      map.addSource('track', { type: 'geojson', data: EMPTY_LINE, lineMetrics: true });
-      map.addSource('points', { type: 'geojson', data: EMPTY_FC });
-      map.addLayer({
-        id: 'track-casing',
-        type: 'line',
-        source: 'track',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': '#000', 'line-opacity': 0.55, 'line-width': mini ? 6 : ['interpolate', ['linear'], ['zoom'], 8, 5, 16, 10] },
-      });
-      map.addLayer({
-        id: 'track',
-        type: 'line',
-        source: 'track',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-width': mini ? 3.5 : ['interpolate', ['linear'], ['zoom'], 8, 2.5, 16, 5.5], 'line-gradient': ['interpolate', ['linear'], ['line-progress'], 0, '#D4FF3A', 1, '#D4FF3A'] },
-      });
-      map.addLayer({
-        id: 'track-veil',
-        type: 'line',
-        source: 'track',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-width': mini ? 4 : ['interpolate', ['linear'], ['zoom'], 8, 3, 16, 6.5], 'line-gradient': veilFor(0, true) },
-      });
-      map.addLayer({
-        id: 'points',
-        type: 'circle',
-        source: 'points',
-        paint: {
-          'circle-radius': ['match', ['get', 'kind'], 'start', 5, 'end', 5, 4],
-          'circle-color': ['match', ['get', 'kind'], 'start', '#ffffff', 'end', '#0c0d0f', '#ffffff'],
-          'circle-stroke-width': 2,
-          'circle-stroke-color': ['match', ['get', 'kind'], 'end', '#ffffff', 'hl', '#0c0d0f', '#0c0d0f'],
-        },
-      });
-      setBase(map, useApp.getState().mapStyle);
-      setReady(true);
+    map.on('style.load', () => {
+      if (map.getSource('track')) setEpoch((e) => e + 1);
     });
 
     if (!mini) {
       map.on('dragstart', () => useApp.getState().follow && useApp.getState().set({ follow: false }));
+      // Click another clip's line to jump to that clip, at that spot.
+      map.on('click', 'trip-line', (e) => {
+        const f = e.features?.[0];
+        const id = f?.properties?.id as string | undefined;
+        const target = useApp.getState().files.find((x) => x.id === id);
+        const g = target?.telemetry?.gps;
+        if (!target || !g) return;
+        let best = 0;
+        let bestD = Infinity;
+        for (let i = 0; i < g.t.length; i += 5) {
+          const d = (g.lon[i] - e.lngLat.lng) ** 2 + (g.lat[i] - e.lngLat.lat) ** 2;
+          if (d < bestD) {
+            bestD = d;
+            best = i;
+          }
+        }
+        usePlayback.setState({ pendingSeek: g.t[best] });
+        useApp.getState().setActive(target.id);
+      });
+      map.on('mouseenter', 'trip-line', () => (map.getCanvas().style.cursor = 'pointer'));
+      map.on('mouseleave', 'trip-line', () => (map.getCanvas().style.cursor = ''));
     }
 
     const ro = new ResizeObserver(() => map.resize());
@@ -179,23 +245,43 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
     };
   }, [mini]);
 
-  // Base layer.
+  // Base style: fetch, add the route layers, swap in. Latest request wins.
+  const styleReq = useRef(0);
   useEffect(() => {
     const map = mapRef.current;
-    if (ready && map) setBase(map, mapStyle);
-  }, [ready, mapStyle]);
+    if (!map) return;
+    const req = ++styleReq.current;
+    const apply = (base: StyleSpecification) => {
+      if (req !== styleReq.current || mapRef.current !== map) return;
+      map.setStyle(withOverlay(base, mini, dark), { diff: false });
+      // MapLibre opens the compact attribution until the first drag; on a small
+      // pane it covers the map, so start it folded (the (i) button opens it).
+      map.once('idle', () => {
+        map.getContainer().querySelector('.maplibregl-ctrl-attrib.maplibregl-compact')?.classList.remove('maplibregl-compact-show');
+      });
+    };
+    loadBaseStyle(mapStyle as MapStyleId)
+      .then((s) => {
+        setStyleError(false);
+        apply(s);
+      })
+      .catch(() => {
+        setStyleError(true);
+        apply(BARE);
+      });
+  }, [mapStyle, mini, dark]);
 
-  // Track geometry and colouring.
+  // Track geometry.
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map) return;
-    const track = map.getSource('track') as GeoJSONSource;
-    const points = map.getSource('points') as GeoJSONSource;
+    const track = map.getSource('track') as GeoJSONSource | undefined;
+    const points = map.getSource('points') as GeoJSONSource | undefined;
+    if (!track || !points) return;
     const g = tel?.gps;
     if (!tel || !g) {
       track.setData(EMPTY_LINE);
       points.setData(EMPTY_FC);
-      markerRef.current?.remove();
       return;
     }
     const coords: [number, number][] = [];
@@ -210,14 +296,32 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
       if (s) feats.push({ type: 'Feature', properties: { kind: 'hl' }, geometry: { type: 'Point', coordinates: [s.lon, s.lat] } });
     }
     points.setData({ type: 'FeatureCollection', features: feats });
-    markerRef.current?.setLngLat(coords[0]).addTo(map);
-  }, [ready, tel]);
+  }, [epoch, ready, tel]);
+
+  // The rest of the trip: every other loaded clip with GPS, faint and clickable.
+  const tripKey = files.map((f) => `${f.id}:${f.telemetry?.gps ? 1 : 0}`).join(',');
+  const trip = useMemo<FeatureCollection>(() => {
+    const feats: Feature[] = [];
+    for (const f of files) {
+      if (f.id === activeId || !f.telemetry?.gps) continue;
+      const step = Math.max(1, Math.floor(f.telemetry.gps.t.length / 1500));
+      const lines = trackLines(f.telemetry, step);
+      if (lines.length) feats.push({ type: 'Feature', properties: { id: f.id, name: f.file.name }, geometry: { type: 'MultiLineString', coordinates: lines } });
+    }
+    return { type: 'FeatureCollection', features: feats };
+  }, [tripKey, activeId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!ready || !map || !tel?.gps) return;
+    if (!ready || !map) return;
+    (map.getSource('trip') as GeoJSONSource | undefined)?.setData(trip);
+  }, [epoch, ready, trip]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map || !tel?.gps || !map.getLayer('track')) return;
     map.setPaintProperty('track', 'line-gradient', gradientFor(tel, trackColor, accent));
-  }, [ready, tel, trackColor, accent]);
+  }, [epoch, ready, tel, trackColor, accent]);
 
   useEffect(() => {
     markerRef.current?.getElement().style.setProperty('--marker', accent);
@@ -233,19 +337,20 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
         map.addSource('dem-hs', { type: 'raster-dem', tiles: DEM_TILES, encoding: 'terrarium', tileSize: 256, maxzoom: 15 });
       }
       if (map.getLayer('hillshade')) map.removeLayer('hillshade');
-      {
-        map.addLayer(
-          {
-            id: 'hillshade',
-            type: 'hillshade',
-            source: 'dem-hs',
-            paint: dark
-              ? { 'hillshade-exaggeration': 0.55, 'hillshade-shadow-color': 'rgba(0,0,0,0.65)', 'hillshade-highlight-color': 'rgba(255,255,255,0.22)', 'hillshade-accent-color': 'rgba(0,0,0,0.3)' }
-              : { 'hillshade-exaggeration': 0.4, 'hillshade-shadow-color': 'rgba(40,40,50,0.5)', 'hillshade-highlight-color': 'rgba(255,255,255,0.4)', 'hillshade-accent-color': 'rgba(0,0,0,0.15)' },
-          },
-          'track-casing',
-        );
-      }
+      // Shade the ground, under roads and labels where the style has them.
+      const layers = map.getStyle().layers;
+      const before = layers.find((l) => /^(tunnel|road|bridge|building|highway)/.test(l.id))?.id ?? 'trip-line';
+      map.addLayer(
+        {
+          id: 'hillshade',
+          type: 'hillshade',
+          source: 'dem-hs',
+          paint: dark
+            ? { 'hillshade-exaggeration': 0.55, 'hillshade-shadow-color': 'rgba(0,0,0,0.65)', 'hillshade-highlight-color': 'rgba(255,255,255,0.22)', 'hillshade-accent-color': 'rgba(0,0,0,0.3)' }
+            : { 'hillshade-exaggeration': 0.4, 'hillshade-shadow-color': 'rgba(40,40,50,0.5)', 'hillshade-highlight-color': 'rgba(255,255,255,0.4)', 'hillshade-accent-color': 'rgba(0,0,0,0.15)' },
+        },
+        before,
+      );
       map.setTerrain({ source: 'dem', exaggeration: terrain });
       map.setSky({
         'sky-color': dark ? '#0b0c10' : '#cfd8e3',
@@ -274,19 +379,43 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
     }
     // headingUp intentionally not a dependency: only affects the exit animation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, chase, mini, terrain, dark]);
+  }, [epoch, ready, chase, mini, terrain, dark]);
 
   // Fit to the track when it first becomes visible.
   useEffect(() => {
     const map = mapRef.current;
-    if (!ready || !map || !tel?.gps || !active) return;
+    if (!ready || !map || !active || !tel) return;
     if (fitted.current === tel) return;
-    const b = boundsOf(tel);
-    if (!b) return;
+    let b = boundsOf(tel);
+    if (!b) {
+      // No GPS in this clip: zoom to where a neighbouring clip puts it.
+      const st = useApp.getState();
+      const w = whereAt(tel, 0, st.files, st.activeId);
+      if (w.kind === 'neighbour') {
+        const near: [number, number] = [w.lon, w.lat];
+        const d = 0.004;
+        b = [
+          [near[0] - d, near[1] - d * 0.8],
+          [near[0] + d, near[1] + d * 0.8],
+        ];
+      }
+    }
+    if (!b) {
+      // Otherwise show the rest of the trip, if any.
+      const all = trip.features.flatMap((f) => (f.geometry.type === 'MultiLineString' ? f.geometry.coordinates.flat() : []));
+      if (!all.length) return;
+      const xs = all.map((c) => c[0]);
+      const ys = all.map((c) => c[1]);
+      b = [
+        [Math.min(...xs), Math.min(...ys)],
+        [Math.max(...xs), Math.max(...ys)],
+      ];
+    }
+    const bounds = b;
     const fit = () => {
       if (!map.getContainer().clientWidth) return false;
       map.resize();
-      map.fitBounds(b, { padding: mini ? 24 : 60, duration: 0, maxZoom: mini ? 15.5 : 16.5 });
+      map.fitBounds(bounds, { padding: mini ? 24 : 60, duration: 0, maxZoom: mini ? 15.5 : 16.5 });
       cam.current.zoom = map.getZoom();
       fitted.current = tel;
       return true;
@@ -295,20 +424,52 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
       const id = setTimeout(fit, 50);
       return () => clearTimeout(id);
     }
-  }, [ready, tel, active, mini]);
+  }, [ready, tel, active, mini, trip]);
 
   // Per-frame updates: marker, progress veil, camera.
   useEffect(() => {
     const map = mapRef.current;
-    if (!ready || !map || !tel?.gps) return;
+    if (!ready || !map || !tel) return;
+    const marker = markerRef.current!;
     let lastP = -1;
+    let shown = false;
     const update = (t: number) => {
       if (!active) return;
+      if (!tel.gps) {
+        // No fix anywhere in this clip: a hollow marker where a neighbouring clip was.
+        const st = useApp.getState();
+        const w = whereAt(tel, t, st.files, st.activeId);
+        if (w.kind === 'neighbour') {
+          marker.setLngLat([w.lon, w.lat]).setRotation(0);
+          marker.getElement().classList.add('is-stale', 'is-approx');
+          if (!shown) marker.addTo(map);
+          shown = true;
+          if (!mini && useApp.getState().follow) map.jumpTo({ center: [w.lon, w.lat] });
+        } else if (shown) {
+          marker.remove();
+          shown = false;
+        }
+        return;
+      }
+      marker.getElement().classList.remove('is-approx');
       const s = sampleAt(tel, t);
       if (!s) return;
-      markerRef.current?.setLngLat([s.lon, s.lat]).setRotation(s.heading);
-      markerRef.current?.getElement().classList.toggle('is-stale', !s.live);
-      if (Math.abs(s.pathFrac - lastP) > 0.0004) {
+      // In a GPS gap, park the marker on the last real fix rather than gliding across the gap.
+      let lat = s.lat;
+      let lon = s.lon;
+      if (!s.live) {
+        const g = tel.gps;
+        const i = Math.max(0, bisect(g.t, t));
+        lat = g.lat[i];
+        lon = g.lon[i];
+      }
+      marker.setLngLat([lon, lat]).setRotation(s.heading);
+      marker.getElement().classList.toggle('is-stale', !s.live);
+      if (!shown) {
+        marker.addTo(map);
+        shown = true;
+      }
+      if (map.getLayer('track-veil') && Math.abs(s.pathFrac - lastP) > 0.0004) {
         lastP = s.pathFrac;
         map.setPaintProperty('track-veil', 'line-gradient', veilFor(s.pathFrac, dark));
       }
@@ -317,16 +478,16 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
       const dt = jump ? 1 : Math.min(0.25, Math.abs(t - c.t));
       c.t = t;
       if (mini) {
-        map.jumpTo({ center: [s.lon, s.lat], bearing: headingUp ? s.heading : 0, zoom: 15.2 });
+        map.jumpTo({ center: [lon, lat], bearing: headingUp ? s.heading : 0, zoom: 15.2 });
       } else if (chase) {
         const kmh = s.speed * 3.6;
         const targetZoom = Math.max(14.6, Math.min(17.2, 17.2 - kmh / 55));
         c.bearing = jump ? s.heading : c.bearing + angleDiff(c.bearing, s.heading) * Math.min(1, dt * 2.5);
         c.zoom = jump ? targetZoom : c.zoom + (targetZoom - c.zoom) * Math.min(1, dt * 1.2);
         const h = map.getContainer().clientHeight;
-        map.jumpTo({ center: [s.lon, s.lat], bearing: c.bearing, pitch: 64, zoom: c.zoom, padding: { top: h * 0.38, bottom: 0, left: 0, right: 0 } });
+        map.jumpTo({ center: [lon, lat], bearing: c.bearing, pitch: 64, zoom: c.zoom, padding: { top: h * 0.38, bottom: 0, left: 0, right: 0 } });
       } else if (useApp.getState().follow) {
-        const opts: maplibregl.JumpToOptions = { center: [s.lon, s.lat], padding: { top: 0, bottom: 0, left: 0, right: 0 } };
+        const opts: maplibregl.JumpToOptions = { center: [lon, lat], padding: { top: 0, bottom: 0, left: 0, right: 0 } };
         if (useApp.getState().headingUp) {
           c.bearing = jump ? s.heading : c.bearing + angleDiff(c.bearing, s.heading) * Math.min(1, dt * 2.5);
           opts.bearing = c.bearing;
@@ -335,10 +496,14 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
       }
     };
     update(usePlayback.getState().t);
-    return usePlayback.subscribe((st, prev) => {
+    const unsub = usePlayback.subscribe((st, prev) => {
       if (st.t !== prev.t) update(st.t);
     });
-  }, [ready, tel, chase, mini, headingUp, active, dark, follow]);
+    return () => {
+      unsub();
+      marker.remove();
+    };
+  }, [epoch, ready, tel, chase, mini, headingUp, active, dark, follow]);
 
   const fitTrack = () => {
     const map = mapRef.current;
@@ -349,11 +514,12 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
   };
 
   const noGps = tel && !tel.gps;
+  const otherClipsWithGps = trip.features.length > 0;
 
   return (
     <div className={`trackmap trackmap--${variant}${chase ? ' trackmap--chase' : ''}`}>
       <div ref={el} className="trackmap__canvas" />
-      {!mini && !chase && tel?.gps && (
+      {!mini && !chase && (tel?.gps || otherClipsWithGps) && (
         <div className="map-tools">
           <button className="icon-btn" title="Zoom in" onClick={() => mapRef.current?.zoomIn()}>
             <Icon name="plus" />
@@ -375,9 +541,11 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
           >
             <Icon name="compass" />
           </button>
-          <button className="icon-btn" title="Fit whole track" onClick={fitTrack}>
-            <Icon name="fit" />
-          </button>
+          {tel?.gps && (
+            <button className="icon-btn" title="Fit whole track" onClick={fitTrack}>
+              <Icon name="fit" />
+            </button>
+          )}
         </div>
       )}
       {!mini && chase && tel?.gps && (
@@ -385,12 +553,15 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
           <span className="dot" /> 3D chase · terrain ×{terrain.toFixed(1)}
         </div>
       )}
-      {noGps && !mini && (
+      {styleError && !mini && <div className="map-note">Couldn’t load the map tiles. Check your connection or pick another map style.</div>}
+      {noGps && !mini && !otherClipsWithGps && (
         <div className="map-empty">
-          <div className="map-empty__title">No GPS in this clip</div>
+          <div className="map-empty__title">{tel.gpsStats.samples ? 'No GPS fix in this clip' : 'No GPS in this clip'}</div>
           <p>
-            The camera didn’t record a position. GPS may have been off, had no satellite lock, or the model has no GPS
-            receiver (HERO12 Black). Motion data still plays.
+            {tel.gpsStats.samples
+              ? 'The camera recorded GPS, but never had a reliable satellite fix, so there is no position to show. This is common right after switching on, or when the camera sits inside a car or bus.'
+              : 'The camera didn’t record a position. GPS may have been off, or the model has no GPS receiver (HERO12 Black).'}{' '}
+            Load the clips recorded before and after it to see roughly where it was.
           </p>
         </div>
       )}

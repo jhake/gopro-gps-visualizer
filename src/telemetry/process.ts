@@ -16,13 +16,23 @@ export interface BuildOptions {
   highlights?: number[];
   firmware?: string;
   geoid?: Geoid | null;
+  /** Camera clock at the start of the recording, ms since epoch (NaN when unknown). */
+  created?: number;
 }
 
 const G = 9.80665;
 const GPS_EPOCH = Date.UTC(2000, 0, 1);
-const MAX_DOP = 15;
 
-interface RawFix {
+/**
+ * Receiver-reported quality a sample needs before we trust it: a 3D fix with
+ * a reasonable DOP. 2D fixes from these cameras are routinely hundreds of
+ * kilometres off, so they are never used. DOP alone is not enough (bad 3D
+ * fixes often report a good DOP); cleanFixes also checks height and motion.
+ */
+const MIN_FIX = 3;
+const MAX_DOP = 10;
+
+export interface RawFix {
   t: number;
   lat: number;
   lon: number;
@@ -69,6 +79,7 @@ export function buildTelemetry(payloads: TimedPayload[], opts: BuildOptions): Te
   }
 
   const cleaned = cleanFixes(fixes);
+  const clock = clockFor(fixes, cleaned, opts.created ?? NaN);
   if (cleaned.length && !cleaned[0].msl && opts.geoid) {
     for (const f of cleaned) f.alt -= opts.geoid.at(f.lat, f.lon);
     notes.push('geoid-corrected');
@@ -91,8 +102,45 @@ export function buildTelemetry(payloads: TimedPayload[], opts: BuildOptions): Te
     imu,
     highlights: opts.highlights ?? [],
     summary: summarize(gps, derived, imu, duration),
+    clock,
+    gpsStats: { samples: fixes.length, kept: gps ? cleaned.length : 0, lastKnown: lastKnown(fixes) },
     notes,
   };
+}
+
+/**
+ * Works out the wall-clock time of the first video frame. GPS time is the
+ * reference; the receiver often knows the time before it has a position, so
+ * rows without a fix still count when their date agrees with the camera's
+ * own clock. The camera clock (mvhd creation time) is the last resort.
+ */
+function clockFor(all: RawFix[], kept: RawFix[], created: number): Telemetry['clock'] {
+  const median = (xs: number[]) => {
+    const s = xs.filter(Number.isFinite).sort((a, b) => a - b);
+    return s.length ? s[s.length >> 1] : NaN;
+  };
+  const fromFixes = median(kept.map((f) => f.utc - f.t * 1000));
+  if (Number.isFinite(fromFixes)) return { start: fromFixes, source: 'gps' };
+  // Cold-start rows carry a placeholder date; only trust them near the camera clock.
+  const sane = (ms: number) =>
+    Number.isFinite(ms) && ms > Date.UTC(2016, 0, 1) && (!Number.isFinite(created) || Math.abs(ms - created) < 36 * 3600e3);
+  const fromRows = median(all.map((f) => f.utc - f.t * 1000).filter(sane));
+  if (Number.isFinite(fromRows)) return { start: fromRows, source: 'gps' };
+  if (Number.isFinite(created) && created > Date.UTC(2010, 0, 1)) return { start: created, source: 'camera' };
+  return { start: NaN, source: 'none' };
+}
+
+/**
+ * The position a receiver keeps reporting while it has no fix: its last
+ * known one. Good enough to guess a time zone, never drawn on the map.
+ */
+function lastKnown(all: RawFix[]): [number, number] | null {
+  for (const f of all) {
+    if (Number.isFinite(f.lat) && Number.isFinite(f.lon) && Math.abs(f.lat) <= 90 && Math.abs(f.lon) <= 180 && (Math.abs(f.lat) > 1e-4 || Math.abs(f.lon) > 1e-4)) {
+      return [f.lat, f.lon];
+    }
+  }
+  return null;
 }
 
 /** Older cameras report "Camera" as the device name; the firmware string tells the model. */
@@ -154,31 +202,95 @@ function fixesFromGps5(items: Timed<StreamSample>[]): RawFix[] {
   return out;
 }
 
-/** Drops samples without a fix, with poor precision, or that jump implausibly. */
-function cleanFixes(fixes: RawFix[]): RawFix[] {
-  const ok = fixes.filter(
-    (f) =>
-      f.fix >= 2 &&
-      f.dop <= MAX_DOP &&
-      Number.isFinite(f.lat) &&
-      Number.isFinite(f.lon) &&
-      Math.abs(f.lat) <= 90 &&
-      Math.abs(f.lon) <= 180 &&
-      !(Math.abs(f.lat) < 1e-6 && Math.abs(f.lon) < 1e-6),
-  );
-  ok.sort((a, b) => a.t - b.t);
-  const out: RawFix[] = [];
+/** Lowest believable altitude: nothing on land is lower except the Dead Sea rift. */
+function minAltitude(lat: number, lon: number): number {
+  return lat > 29 && lat < 34 && lon > 34.5 && lon < 36.5 ? -450 : -200;
+}
+
+/** Two samples less than a few seconds apart: could the camera have moved between them? */
+function closeEnough(a: RawFix, b: RawFix): boolean {
+  const dt = b.t - a.t;
+  const d = haversine(a.lat, a.lon, b.lat, b.lon);
+  return d <= (Math.max(a.speed, b.speed) * 1.5 + 5) * dt + 15;
+}
+
+/**
+ * Two samples either side of a gap (tunnel, lost lock): reachable at ground
+ * speed, with a believable change in height?
+ */
+function reachable(a: RawFix, b: RawFix): boolean {
+  const dt = Math.max(0.1, b.t - a.t);
+  const d = haversine(a.lat, a.lon, b.lat, b.lon);
+  const vmax = Math.max(45, Math.max(a.speed, b.speed) * 1.3);
+  if (d > vmax * dt + 50) return false;
+  return Math.abs(b.alt - a.alt) <= 30 + 2 * dt;
+}
+
+/**
+ * Keeps only positions we can trust. GoPro receivers report "fixes" that are
+ * kilometres off (or in another country) when the sky view is poor, so:
+ *
+ * 1. require a 3D fix with good DOP and a believable altitude and speed;
+ * 2. split what is left into runs that move plausibly from sample to sample;
+ * 3. starting from the longest run, chain on the neighbouring runs that can be
+ *    reached from it, discarding the ones that can't.
+ *
+ * Starting from the longest run (not the first sample) means one bad sample
+ * at the start can no longer pull the whole track to the wrong place.
+ */
+export function cleanFixes(fixes: RawFix[]): RawFix[] {
+  const ok = fixes
+    .filter(
+      (f) =>
+        f.fix >= MIN_FIX &&
+        f.dop > 0 &&
+        f.dop <= MAX_DOP &&
+        Number.isFinite(f.lat) &&
+        Number.isFinite(f.lon) &&
+        Number.isFinite(f.alt) &&
+        Math.abs(f.lat) <= 90 &&
+        Math.abs(f.lon) <= 180 &&
+        !(Math.abs(f.lat) < 1e-4 && Math.abs(f.lon) < 1e-4) &&
+        f.alt >= minAltitude(f.lat, f.lon) &&
+        f.alt <= 15000 &&
+        // Airliner speeds only make sense at altitude.
+        !(f.speed > 95 && f.alt < 1500),
+    )
+    .sort((a, b) => a.t - b.t);
+
+  const runs: RawFix[][] = [];
   for (const f of ok) {
-    const prev = out[out.length - 1];
-    if (prev) {
-      const dt = f.t - prev.t;
-      if (dt <= 0) continue;
-      const d = haversine(prev.lat, prev.lon, f.lat, f.lon);
-      const plausible = Math.max(prev.speed, f.speed) * dt * 3 + 30 + 10 * dt;
-      if (d / dt > 90 && d > plausible) continue;
-    }
-    out.push(f);
+    const run = runs[runs.length - 1];
+    const prev = run?.[run.length - 1];
+    if (prev && f.t <= prev.t) continue;
+    if (prev && f.t - prev.t <= 3 && closeEnough(prev, f)) run.push(f);
+    else runs.push([f]);
   }
+  if (!runs.length) return [];
+
+  let main = 0;
+  for (let i = 1; i < runs.length; i++) if (runs[i].length > runs[main].length) main = i;
+  const keep = new Set<number>([main]);
+  // Tiny runs may be accepted, but only runs with some substance become the
+  // new reference point, so a lucky outlier can't drag the chain away.
+  const anchorable = (r: RawFix[]) => r.length >= 10;
+
+  let anchor = runs[main][runs[main].length - 1];
+  for (let i = main + 1; i < runs.length; i++) {
+    if (!reachable(anchor, runs[i][0])) continue;
+    keep.add(i);
+    if (anchorable(runs[i])) anchor = runs[i][runs[i].length - 1];
+  }
+  anchor = runs[main][0];
+  for (let i = main - 1; i >= 0; i--) {
+    const r = runs[i];
+    if (!reachable(r[r.length - 1], anchor)) continue;
+    keep.add(i);
+    if (anchorable(r)) anchor = r[0];
+  }
+
+  const out: RawFix[] = [];
+  runs.forEach((r, i) => keep.has(i) && out.push(...r));
   return out;
 }
 

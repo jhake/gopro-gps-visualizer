@@ -80,6 +80,18 @@ export interface Telemetry {
   /** HiLight tags in seconds. */
   highlights: number[];
   summary: TelemetrySummary;
+  /**
+   * Wall-clock time of the first frame (UTC ms). `gps` when it comes from the
+   * GPS receiver, `camera` when only the camera's own clock was available.
+   */
+  clock: { start: number; source: 'gps' | 'camera' | 'none' };
+  /** How many GPS samples the camera wrote, and how many passed the quality checks. */
+  gpsStats: {
+    samples: number;
+    kept: number;
+    /** Position the receiver held while it had no fix; only good for guessing a time zone. */
+    lastKnown: [number, number] | null;
+  };
   /** Which GPS stream was used (GPS5 / GPS9) and whether altitude was geoid-corrected. */
   notes: string[];
 }

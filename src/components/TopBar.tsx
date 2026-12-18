@@ -4,6 +4,7 @@ import { useActiveFile, useApp, type ViewMode } from '../state/store';
 import { Icon, Logo } from './Icons';
 
 export const VIEWS: { id: ViewMode; label: string; hint: string }[] = [
+  { id: 'travel', label: 'Travel', hint: 'Video with map, place and local time' },
   { id: 'hud', label: 'HUD', hint: 'Video with telemetry overlay' },
   { id: 'split', label: 'Split', hint: 'Video beside the map' },
   { id: 'map', label: 'Map', hint: 'Map with picture-in-picture video' },
@@ -17,7 +18,7 @@ export function OpenButton({ label = 'Open', primary = false }: { label?: string
     <>
       <button className={primary ? 'btn btn--primary' : 'btn'} onClick={() => input.current?.click()}>
         <Icon name="upload" size={16} />
-        {label}
+        <span className="btn__label">{label}</span>
       </button>
       <input
         ref={input}
@@ -89,7 +90,7 @@ export function TopBar({ onHelp }: { onHelp: () => void }) {
             MI
           </button>
         </div>
-        <button className="icon-btn" onClick={onHelp} title="Keyboard shortcuts (?)">
+        <button className="icon-btn topbar__keys" onClick={onHelp} title="Keyboard shortcuts (?)">
           <Icon name="keyboard" />
         </button>
         <OpenButton />

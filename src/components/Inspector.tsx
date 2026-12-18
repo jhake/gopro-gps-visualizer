@@ -3,8 +3,9 @@ import { ELEV_RAMP, GRADE_RAMP, SPEED_RAMP, rampCss } from '../lib/colors';
 import { exportCsv, exportGeoJson, exportGpx } from '../lib/export';
 import { MAP_STYLES } from '../lib/mapStyles';
 import { imuAt, sampleAt } from '../lib/sample';
-import { UNITS, compassPoint, fmtBytes, fmtClock, fmtDate, fmtDistance, fmtDuration, fmtNum, fmtTime } from '../lib/units';
-import { player, usePlayback } from '../state/playback';
+import { UNITS, compassPoint, fmtBytes, fmtClock, fmtDate, fmtDayMonth, fmtDistance, fmtDuration, fmtNum, fmtOffset, fmtTime, zoneCity } from '../lib/units';
+import { clipZone, useWhereNow, useZoneTable } from '../lib/where';
+import { player } from '../state/playback';
 import { ACCENTS, HUD_PRESETS, useActiveFile, useApp, type MapStyleId, type TrackColor, type WidgetId } from '../state/store';
 import { Icon } from './Icons';
 import { OpenButton } from './TopBar';
@@ -36,11 +37,8 @@ function Section({ title, children, aside }: { title: string; children: ReactNod
 }
 
 function LiveData() {
-  const file = useActiveFile();
-  const tel = file?.telemetry ?? null;
-  const t = usePlayback((s) => s.t);
+  const { tel, t, zone, ms } = useWhereNow();
   const units = useApp((s) => s.units);
-  const utc = useApp((s) => s.utc);
   const u = UNITS[units];
   const s = sampleAt(tel, t);
   const imu = imuAt(tel, t);
@@ -59,7 +57,7 @@ function LiveData() {
         <Stat label="Long. g" value={s ? s.gLong.toFixed(2) : '—'} />
         <Stat label="IMU total" value={imu ? imu.gTotal.toFixed(2) : '—'} unit="g" />
         <Stat label="Tilt" value={imu && Number.isFinite(imu.roll) ? `${imu.roll.toFixed(0)}°` : '—'} />
-        <Stat label={utc ? 'UTC time' : 'Local time'} value={fmtClock(s?.utc ?? NaN, utc)} />
+        <Stat label={zone === 'UTC' ? 'UTC time' : `Time · ${zoneCity(zone)}`} value={fmtClock(ms, zone)} />
         <Stat label="Precision" value={s ? s.dop.toFixed(1) : '—'} unit="DOP" />
         <Stat label="Position" value={s ? `${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}` : '—'} wide />
       </div>
@@ -71,15 +69,19 @@ function Summary() {
   const file = useActiveFile();
   const tel = file?.telemetry;
   const units = useApp((s) => s.units);
-  const utc = useApp((s) => s.utc);
+  const mode = useApp((s) => s.timeZone);
+  useZoneTable();
   if (!file || !tel) return null;
+  const zone = clipZone(tel, mode);
+  const start = tel.clock.start;
+  const end = start + tel.duration * 1000;
   const u = UNITS[units];
   const s = tel.summary;
   const [dv, du] = fmtDistance(s.distance, u);
   return (
     <>
       {tel.gps && (
-        <Section title="Summary" aside={<span className="dim mono">{fmtDate(s.startUtc, utc)}</span>}>
+        <Section title="Summary" aside={<span className="dim mono">{fmtDate(start, zone)}</span>}>
           <div className="stats">
             <Stat label="Distance" value={dv} unit={du} />
             <Stat label="Duration" value={fmtDuration(s.duration)} />
@@ -91,8 +93,8 @@ function Summary() {
             <Stat label="Descent" value={`${s.elevLoss >= 0.5 ? '−' : ''}${fmtNum(s.elevLoss * u.alt.factor)}`} unit={u.alt.label} />
             <Stat label="Alt range" value={`${fmtNum(s.minAlt * u.alt.factor)}–${fmtNum(s.maxAlt * u.alt.factor)}`} unit={u.alt.label} />
             <Stat label="Max lat / long g" value={`${s.maxGLat.toFixed(2)} / ${s.maxGLong.toFixed(2)}`} />
-            <Stat label="Start" value={`${fmtClock(s.startUtc, utc)}`} />
-            <Stat label="End" value={`${fmtClock(s.endUtc, utc)}`} />
+            <Stat label="Start" value={fmtClock(start, zone)} />
+            <Stat label="End" value={fmtClock(end, zone)} />
           </div>
         </Section>
       )}
@@ -116,9 +118,16 @@ function Summary() {
           )}
           <dt>Size</dt>
           <dd>{fmtBytes(file.file.size)}</dd>
+          <dt>Recorded</dt>
+          <dd>
+            {Number.isFinite(start) ? `${fmtDate(start, zone)} ${fmtClock(start, zone)} ${zone === 'UTC' ? 'UTC' : fmtOffset(start, zone)}` : 'unknown'}
+            {tel.clock.source === 'camera' ? ' (camera clock)' : ''}
+          </dd>
           <dt>GPS</dt>
           <dd>
-            {tel.gps ? `${tel.notes[0]} · ${tel.gps.t.length.toLocaleString()} fixes` : 'none'}
+            {tel.gpsStats.samples
+              ? `${tel.notes[0] ?? 'GPS'} · ${tel.gpsStats.kept.toLocaleString()} of ${tel.gpsStats.samples.toLocaleString()} samples usable`
+              : 'none recorded'}
             {tel.notes.includes('geoid-corrected') ? ' · MSL-corrected' : ''}
           </dd>
           <dt>HiLights</dt>
@@ -157,6 +166,9 @@ function Summary() {
 }
 
 const WIDGETS: { id: WidgetId; label: string }[] = [
+  { id: 'stamp', label: 'Dashcam stamp (time, position, place)' },
+  { id: 'place', label: 'Place name' },
+  { id: 'clock', label: 'Clock' },
   { id: 'speed', label: 'Speedometer' },
   { id: 'altitude', label: 'Altitude & grade' },
   { id: 'distance', label: 'Distance & elapsed' },
@@ -165,7 +177,6 @@ const WIDGETS: { id: WidgetId; label: string }[] = [
   { id: 'horizon', label: 'Horizon / tilt' },
   { id: 'heading', label: 'Heading tape' },
   { id: 'minimap', label: 'Mini map' },
-  { id: 'clock', label: 'Clock' },
   { id: 'coords', label: 'Coordinates' },
 ];
 
@@ -272,14 +283,30 @@ function ViewSettings() {
             Imperial
           </button>
         </div>
-        <div className="seg seg--full">
-          <button className={!st.utc ? 'is-on' : ''} onClick={() => st.set({ utc: false })}>
-            Local time
-          </button>
-          <button className={st.utc ? 'is-on' : ''} onClick={() => st.set({ utc: true })}>
-            UTC
-          </button>
+        <div className="field field--col">
+          <label>Show times in</label>
+          <div className="seg seg--full">
+            <button className={st.timeZone === 'place' ? 'is-on' : ''} onClick={() => st.set({ timeZone: 'place' })}>
+              Where filmed
+            </button>
+            <button className={st.timeZone === 'device' ? 'is-on' : ''} onClick={() => st.set({ timeZone: 'device' })}>
+              This device
+            </button>
+            <button className={st.timeZone === 'utc' ? 'is-on' : ''} onClick={() => st.set({ timeZone: 'utc' })}>
+              UTC
+            </button>
+          </div>
         </div>
+      </Section>
+      <Section title="Travel">
+        <div className="toggles">
+          <Toggle on={st.placeNames} onChange={() => st.set({ placeNames: !st.placeNames })} label="Place names" />
+          <Toggle on={st.autoNext} onChange={() => st.set({ autoNext: !st.autoNext })} label="Play the next clip when one ends" />
+        </div>
+        <p className="note">
+          Place names come from OpenStreetMap’s Nominatim service. Only coordinates are sent, rounded to about 150&nbsp;m and at most once a
+          second. Video never leaves your device.
+        </p>
       </Section>
     </>
   );
@@ -287,11 +314,16 @@ function ViewSettings() {
 
 function Files() {
   const files = useApp((s) => s.files);
+  const mode = useApp((s) => s.timeZone);
+  useZoneTable();
   const activeId = useApp((s) => s.activeId);
   const setActive = useApp((s) => s.setActive);
   const removeFile = useApp((s) => s.removeFile);
   const units = useApp((s) => s.units);
   const u = UNITS[units];
+  // Several days of footage: say which day each clip is from.
+  const days = new Set(files.map((f) => (f.telemetry && Number.isFinite(f.telemetry.clock.start) ? fmtDayMonth(f.telemetry.clock.start, clipZone(f.telemetry, mode)) : '')).filter(Boolean));
+  const multiDay = days.size > 1;
   return (
     <Section title={`Clips · ${files.length}`} aside={<OpenButton label="Add" />}>
       <ul className="files">
@@ -307,7 +339,9 @@ function Files() {
                   {f.status === 'error' && <span className="warn">{f.error}</span>}
                   {f.status === 'ready' && tel && (
                     <>
-                      {fmtDuration(tel.duration)} · {tel.gps ? `${dv} ${du}` : 'no GPS'} · {fmtBytes(f.file.size)}
+                      {Number.isFinite(tel.clock.start) &&
+                        `${multiDay ? `${fmtDayMonth(tel.clock.start, clipZone(tel, mode))} ` : ''}${fmtClock(tel.clock.start, clipZone(tel, mode)).slice(0, 5)} · `}
+                      {fmtDuration(tel.duration)} · {tel.gps ? `${dv} ${du}` : tel.gpsStats.samples ? 'no GPS fix' : 'no GPS'} · {fmtBytes(f.file.size)}
                     </>
                   )}
                 </span>

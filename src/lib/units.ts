@@ -55,23 +55,71 @@ export function fmtDuration(s: number): string {
   return `${sec}s`;
 }
 
-export function fmtClock(ms: number, utc: boolean): string {
-  if (!Number.isFinite(ms)) return '--:--:--';
-  const d = new Date(ms);
-  const p = (n: number) => n.toString().padStart(2, '0');
-  return utc
-    ? `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`
-    : `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+const fmtCache = new Map<string, Intl.DateTimeFormat>();
+function formatter(key: string, opts: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  let f = fmtCache.get(key);
+  if (!f) {
+    try {
+      f = new Intl.DateTimeFormat('en-GB', opts);
+    } catch {
+      // Unknown zone name: fall back to this device's zone.
+      f = new Intl.DateTimeFormat('en-GB', { ...opts, timeZone: undefined });
+    }
+    fmtCache.set(key, f);
+  }
+  return f;
 }
 
-export function fmtDate(ms: number, utc: boolean): string {
+/** `zone` is an IANA name, "UTC", or undefined for this device's zone. */
+export function fmtClock(ms: number, zone?: string): string {
+  if (!Number.isFinite(ms)) return '--:--:--';
+  return formatter(`c|${zone}`, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: zone }).format(ms);
+}
+
+export function fmtDate(ms: number, zone?: string): string {
   if (!Number.isFinite(ms)) return '';
-  return new Date(ms).toLocaleDateString('en-GB', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    timeZone: utc ? 'UTC' : undefined,
-  });
+  return formatter(`d|${zone}`, { day: '2-digit', month: 'short', year: 'numeric', timeZone: zone }).format(ms);
+}
+
+/** "14 Dec" */
+export function fmtDayMonth(ms: number, zone?: string): string {
+  if (!Number.isFinite(ms)) return '';
+  return formatter(`m|${zone}`, { day: 'numeric', month: 'short', timeZone: zone }).format(ms);
+}
+
+/** "Sat 14 Dec 2026" */
+export function fmtLongDate(ms: number, zone?: string): string {
+  if (!Number.isFinite(ms)) return '';
+  return formatter(`l|${zone}`, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: zone }).format(ms);
+}
+
+/** "2026-12-14" for the dashcam stamp. */
+export function fmtIsoDate(ms: number, zone?: string): string {
+  if (!Number.isFinite(ms)) return '----------';
+  const parts = formatter(`i|${zone}`, { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: zone }).formatToParts(ms);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+/** UTC offset of a zone at an instant, e.g. "UTC+9" or "UTC−3:30". */
+export function fmtOffset(ms: number, zone?: string): string {
+  if (!Number.isFinite(ms)) return '';
+  const name =
+    formatter(`o|${zone}`, { timeZone: zone, timeZoneName: 'longOffset' })
+      .formatToParts(ms)
+      .find((p) => p.type === 'timeZoneName')?.value ?? '';
+  const m = /GMT([+-−])(\d{2}):(\d{2})/.exec(name);
+  if (!m) return 'UTC';
+  const h = Number(m[2]);
+  const min = m[3] === '00' ? '' : `:${m[3]}`;
+  return `UTC${m[1] === '+' ? '+' : '−'}${h}${min}`;
+}
+
+/** Short city label for an IANA zone: "Asia/Seoul" → "Seoul". */
+export function zoneCity(zone?: string): string {
+  if (!zone) return 'This device';
+  if (zone === 'UTC') return 'UTC';
+  return zone.split('/').pop()!.replace(/_/g, ' ');
 }
 
 export function fmtCoord(v: number, pos: string, neg: string): string {

@@ -3,6 +3,7 @@ import { player, usePlayback } from '../state/playback';
 import { useActiveFile, useApp } from '../state/store';
 import { Hud, type Rect } from './Hud';
 import { Icon } from './Icons';
+import { TravelInfo } from './TravelInfo';
 
 const TrackMap = lazy(() => import('./TrackMap'));
 
@@ -62,11 +63,13 @@ function VideoPane() {
     setNoPicture(v.videoWidth === 0);
     usePlayback.setState({ duration: v.duration || tel?.duration || 0, videoStatus: 'ok' });
     player.sync();
+    player.ready();
   };
 
   const onError = () => {
     if (!file) return;
     usePlayback.setState({ videoStatus: 'unsupported', duration: tel?.duration || usePlayback.getState().duration });
+    player.ready();
   };
 
   const scale = Math.min(size.width / dims.w, size.height / dims.h) || 0;
@@ -120,6 +123,7 @@ function VideoPane() {
         </div>
       )}
       {!pip && (view === 'hud' || view === 'split') && <Hud rect={rect} exclude={view === 'split' ? ['minimap'] : []} />}
+      {view === 'travel' && <Hud rect={rect} only={['stamp']} />}
       {pip && (
         <div className="pip-badge">
           <Icon name="fit" size={14} />
@@ -138,7 +142,7 @@ function MapPane() {
   const view = useApp((s) => s.view);
   const pane = useRef<HTMLDivElement>(null);
   const size = useSize(pane);
-  const active = view === 'split' || view === 'map' || view === 'chase';
+  const active = view === 'split' || view === 'map' || view === 'chase' || view === 'travel';
   const overlay = view === 'map' || view === 'chase';
   return (
     <div ref={pane} className="pane pane--map">
@@ -150,12 +154,32 @@ function MapPane() {
   );
 }
 
+/** Dashcam behaviour: when a clip plays to the end, carry on with the next one. */
+function useAutoAdvance() {
+  useEffect(() => {
+    player.onEnd = () => {
+      const st = useApp.getState();
+      if (!st.autoNext) return;
+      const i = st.files.findIndex((f) => f.id === st.activeId);
+      const next = st.files[i + 1];
+      if (!next) return;
+      usePlayback.setState({ pendingPlay: true, pendingSeek: null });
+      st.setActive(next.id);
+    };
+    return () => {
+      player.onEnd = null;
+    };
+  }, []);
+}
+
 export function Stage() {
   const view = useApp((s) => s.view);
+  useAutoAdvance();
   return (
     <main className={`stage stage--${view}`}>
       <VideoPane />
       <MapPane />
+      {view === 'travel' && <TravelInfo />}
     </main>
   );
 }

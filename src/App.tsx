@@ -16,7 +16,7 @@ const SHORTCUTS: [string, string][] = [
   [', / .', 'Previous / next frame'],
   ['[ / ]', 'Slower / faster'],
   ['N', 'Next HiLight tag'],
-  ['1 – 5', 'HUD · Split · Map · 3D · Clean'],
+  ['1 – 6', 'Travel · HUD · Split · Map · 3D · Clean'],
   ['H', 'Show / hide overlay widgets'],
   ['I', 'Toggle side panel'],
   ['M', 'Mute'],
@@ -160,6 +160,10 @@ export default function App() {
   const [help, setHelp] = useState(false);
   const dragging = useDropZone();
   useShortcuts(setHelp);
+  // On a phone the side panel covers the video: start with it closed.
+  useEffect(() => {
+    if (window.matchMedia('(max-width: 860px)').matches) useApp.getState().set({ inspector: false });
+  }, []);
 
   return (
     <div className={`app${hasFiles ? ' has-files' : ''}${inspector && hasFiles ? ' with-inspector' : ''}`} style={{ '--accent': accent } as CSSProperties}>

@@ -2,10 +2,25 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { Telemetry } from '../telemetry/types';
 import type { UnitSystem } from '../lib/units';
+import { normalizeStyleId, type MapStyleId } from '../lib/mapStyles';
 
-export type ViewMode = 'hud' | 'split' | 'map' | 'chase' | 'clean';
-export type WidgetId = 'speed' | 'altitude' | 'gmeter' | 'heading' | 'minimap' | 'clock' | 'coords' | 'horizon' | 'distance' | 'profile';
-export type MapStyleId = 'dark' | 'light' | 'voyager' | 'satellite' | 'topo' | 'osm';
+export type { MapStyleId };
+export type ViewMode = 'travel' | 'hud' | 'split' | 'map' | 'chase' | 'clean';
+export type WidgetId =
+  | 'place'
+  | 'stamp'
+  | 'speed'
+  | 'altitude'
+  | 'gmeter'
+  | 'heading'
+  | 'minimap'
+  | 'clock'
+  | 'coords'
+  | 'horizon'
+  | 'distance'
+  | 'profile';
+/** Which clock to show: the time where the footage was shot, this device's, or UTC. */
+export type TimeZoneMode = 'place' | 'device' | 'utc';
 export type TrackColor = 'solid' | 'speed' | 'elevation' | 'grade';
 export type GraphChannel = 'speed' | 'elevation' | 'gforce';
 
@@ -23,14 +38,17 @@ export interface LoadedFile {
 export const ACCENTS = ['#D4FF3A', '#3EE6FF', '#FF3D71', '#FFC21A', '#F2F2EE'] as const;
 
 export const HUD_PRESETS: Record<string, { label: string; widgets: WidgetId[] }> = {
+  travel: { label: 'Travel', widgets: ['place', 'stamp', 'minimap', 'clock'] },
   drive: { label: 'Drive', widgets: ['speed', 'gmeter', 'heading', 'minimap', 'clock', 'distance'] },
   ride: { label: 'Ride', widgets: ['speed', 'altitude', 'profile', 'minimap', 'distance', 'horizon'] },
   minimal: { label: 'Minimal', widgets: ['speed', 'minimap'] },
   everything: {
     label: 'Everything',
-    widgets: ['speed', 'altitude', 'gmeter', 'heading', 'minimap', 'clock', 'coords', 'horizon', 'distance', 'profile'],
+    widgets: ['place', 'stamp', 'speed', 'altitude', 'gmeter', 'heading', 'minimap', 'clock', 'coords', 'horizon', 'distance', 'profile'],
   },
 };
+
+const WIDGET_IDS: WidgetId[] = ['place', 'stamp', 'speed', 'altitude', 'gmeter', 'heading', 'minimap', 'clock', 'coords', 'horizon', 'distance', 'profile'];
 
 interface Settings {
   view: ViewMode;
@@ -43,7 +61,11 @@ interface Settings {
   headingUp: boolean;
   follow: boolean;
   terrain: number;
-  utc: boolean;
+  timeZone: TimeZoneMode;
+  /** Look up place names (sends coordinates, never video, to OpenStreetMap's Nominatim). */
+  placeNames: boolean;
+  /** When a clip ends, carry on with the next one, like a dashcam. */
+  autoNext: boolean;
   graph: GraphChannel;
   inspector: boolean;
 }
@@ -60,17 +82,15 @@ interface AppState extends Settings {
   setActive: (id: string) => void;
 }
 
-const allWidgets = (on: WidgetId[]): Record<WidgetId, boolean> => {
-  const ids: WidgetId[] = ['speed', 'altitude', 'gmeter', 'heading', 'minimap', 'clock', 'coords', 'horizon', 'distance', 'profile'];
-  return Object.fromEntries(ids.map((id) => [id, on.includes(id)])) as Record<WidgetId, boolean>;
-};
+const allWidgets = (on: WidgetId[]): Record<WidgetId, boolean> =>
+  Object.fromEntries(WIDGET_IDS.map((id) => [id, on.includes(id)])) as Record<WidgetId, boolean>;
 
 export const useApp = create<AppState>()(
   persist(
     (set) => ({
-      view: 'hud',
+      view: 'travel',
       units: typeof navigator !== 'undefined' && /^en-(US|LR|MM)/.test(navigator.language) ? 'imperial' : 'metric',
-      widgets: allWidgets(['speed', 'altitude', 'gmeter', 'heading', 'minimap', 'clock', 'distance', 'profile', 'horizon']),
+      widgets: allWidgets(['stamp', 'speed', 'altitude', 'gmeter', 'heading', 'minimap', 'clock', 'distance', 'profile', 'horizon']),
       mapStyle: 'dark',
       trackColor: 'speed',
       accent: ACCENTS[0],
@@ -78,7 +98,9 @@ export const useApp = create<AppState>()(
       headingUp: false,
       follow: true,
       terrain: 1.3,
-      utc: false,
+      timeZone: 'place',
+      placeNames: true,
+      autoNext: true,
       graph: 'speed',
       inspector: true,
       files: [],
@@ -99,6 +121,20 @@ export const useApp = create<AppState>()(
     }),
     {
       name: 'trace-settings-v1',
+      version: 2,
+      // v1 had CARTO map styles (now key-only), a UTC on/off switch and no travel view.
+      migrate: (persisted, version) => {
+        const p = (persisted ?? {}) as Record<string, unknown>;
+        if (version < 2) {
+          p.mapStyle = normalizeStyleId(String(p.mapStyle ?? 'dark'));
+          p.timeZone = p.utc ? 'utc' : 'place';
+          delete p.utc;
+          p.view = 'travel';
+          const w = (p.widgets ?? {}) as Record<string, boolean>;
+          p.widgets = { ...w, place: false, stamp: true };
+        }
+        return p as unknown as AppState;
+      },
       partialize: (s) => ({
         view: s.view,
         units: s.units,
@@ -110,7 +146,9 @@ export const useApp = create<AppState>()(
         headingUp: s.headingUp,
         follow: s.follow,
         terrain: s.terrain,
-        utc: s.utc,
+        timeZone: s.timeZone,
+        placeNames: s.placeNames,
+        autoNext: s.autoNext,
         graph: s.graph,
         inspector: s.inspector,
       }),
