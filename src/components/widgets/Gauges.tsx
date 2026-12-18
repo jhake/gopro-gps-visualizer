@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useId, useMemo } from 'react';
 import { bisect, type ImuSample, type Sample } from '../../lib/sample';
 import { fmtNum, type UnitSet } from '../../lib/units';
 import type { Telemetry } from '../../telemetry/types';
@@ -161,15 +161,17 @@ export function Horizon({ imu }: { imu: ImuSample | null }) {
   const roll = imu && Number.isFinite(imu.roll) ? imu.roll : 0;
   const pitch = imu && Number.isFinite(imu.pitch) ? imu.pitch : 0;
   const offset = Math.max(-40, Math.min(40, pitch * 1.2));
+  // Unique per instance: a duplicate id resolves to the first one, which may sit in a hidden HUD.
+  const clip = `hz-clip${useId().replace(/[^\w-]/g, '')}`;
   return (
     <div className="w-horizon">
       <svg viewBox="0 0 100 100" className="w-horizon__dial">
         <defs>
-          <clipPath id="hz-clip">
+          <clipPath id={clip}>
             <circle cx="50" cy="50" r="44" />
           </clipPath>
         </defs>
-        <g clipPath="url(#hz-clip)">
+        <g clipPath={`url(#${clip})`}>
           <g transform={`rotate(${-roll} 50 50) translate(0 ${offset})`}>
             <rect x="-50" y="-100" width="200" height="150" className="hz-sky" />
             <rect x="-50" y="50" width="200" height="150" className="hz-ground" />

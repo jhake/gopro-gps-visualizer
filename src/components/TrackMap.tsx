@@ -10,12 +10,13 @@ import type { Feature, FeatureCollection } from 'geojson';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ELEV_RAMP, GRADE_RAMP, SPEED_RAMP, rampColor } from '../lib/colors';
 import { DEM_TILES, MAP_STYLES, loadBaseStyle, type MapStyleId } from '../lib/mapStyles';
-import { bisect, sampleAt } from '../lib/sample';
-import { whereAt } from '../lib/where';
-import { usePlayback } from '../state/playback';
+import { BRIDGE_GAP, bisect, sampleAt } from '../lib/sample';
+import { fmtClock, fmtTime } from '../lib/units';
+import { clipTime, clipZone, whereAt } from '../lib/where';
+import { player, usePlayback } from '../state/playback';
 import { useApp, useTelemetry, type TrackColor } from '../state/store';
 import { angleDiff } from '../telemetry/geo';
-import type { Telemetry } from '../telemetry/types';
+import type { GpsSeries, Telemetry } from '../telemetry/types';
 import { Icon } from './Icons';
 
 interface Props {
@@ -89,7 +90,7 @@ function trackLines(tel: Telemetry, step = 1): number[][][] {
   return lines;
 }
 
-/** Adds the route layers to a base style: lines under the labels, markers on top. */
+/** Adds the route layers on top of a base style. */
 function withOverlay(base: StyleSpecification, mini: boolean, dark: boolean): StyleSpecification {
   const style = { ...base, sources: { ...base.sources }, layers: [...base.layers] };
   style.sources.trip = { type: 'geojson', data: EMPTY_FC };
@@ -130,8 +131,16 @@ function withOverlay(base: StyleSpecification, mini: boolean, dark: boolean): St
       paint: { 'line-width': w(3, 6.5), 'line-gradient': veilFor(0, dark) },
     },
   ];
-  const firstSymbol = style.layers.findIndex((l) => l.type === 'symbol');
-  style.layers.splice(firstSymbol < 0 ? style.layers.length : firstSymbol, 0, ...lines);
+  // On top of everything in the base map, road names and shields included:
+  // the route is what you came to see.
+  style.layers.push(...lines);
+  if (!mini) {
+    // Invisible, wide copies of the lines so they're easy to hover and click.
+    style.layers.push(
+      { id: 'trip-hit', type: 'line', source: 'trip', layout: { 'line-cap': 'round' }, paint: { 'line-width': 22, 'line-opacity': 0 } },
+      { id: 'track-hit', type: 'line', source: 'track', layout: { 'line-cap': 'round' }, paint: { 'line-width': 22, 'line-opacity': 0 } },
+    );
+  }
   style.layers.push({
     id: 'points',
     type: 'circle',
@@ -144,6 +153,35 @@ function withOverlay(base: StyleSpecification, mini: boolean, dark: boolean): St
     },
   });
   return style;
+}
+
+/**
+ * Index of the fix nearest a map point. Where the route passes the same spot
+ * more than once, prefer the pass nearest in time to `now` (when given).
+ */
+function nearestIndex(g: GpsSeries, lng: number, lat: number, now: number): number {
+  const kx = Math.cos((lat * Math.PI) / 180);
+  const n = g.t.length;
+  const d2 = new Float64Array(n);
+  let best = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = (g.lon[i] - lng) * kx;
+    const dy = g.lat[i] - lat;
+    d2[i] = dx * dx + dy * dy;
+    if (d2[i] < d2[best]) best = i;
+  }
+  if (!Number.isFinite(now)) return best;
+  // Anything within ~10 m of the closest counts as "the same spot".
+  const tol = (Math.sqrt(d2[best]) + 10 / 111195) ** 2;
+  let pick = best;
+  for (let i = 0; i < n; i++) if (d2[i] <= tol && Math.abs(g.t[i] - now) < Math.abs(g.t[pick] - now)) pick = i;
+  return pick;
+}
+
+function pinLabel(tel: Telemetry, t: number, clip: string | null): string {
+  const ms = clipTime(tel, t);
+  const when = Number.isFinite(ms) ? fmtClock(ms, clipZone(tel, useApp.getState().timeZone)) : fmtTime(t, false);
+  return clip ? `${clip.replace(/\.[^.]+$/, '')} · ${when}` : when;
 }
 
 const BARE: StyleSpecification = {
@@ -212,27 +250,67 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
 
     if (!mini) {
       map.on('dragstart', () => useApp.getState().follow && useApp.getState().set({ follow: false }));
-      // Click another clip's line to jump to that clip, at that spot.
-      map.on('click', 'trip-line', (e) => {
-        const f = e.features?.[0];
-        const id = f?.properties?.id as string | undefined;
-        const target = useApp.getState().files.find((x) => x.id === id);
-        const g = target?.telemetry?.gps;
-        if (!target || !g) return;
-        let best = 0;
-        let bestD = Infinity;
-        for (let i = 0; i < g.t.length; i += 5) {
-          const d = (g.lon[i] - e.lngLat.lng) ** 2 + (g.lat[i] - e.lngLat.lat) ** 2;
-          if (d < bestD) {
-            bestD = d;
-            best = i;
-          }
-        }
-        usePlayback.setState({ pendingSeek: g.t[best] });
-        useApp.getState().setActive(target.id);
+
+      // Point at the route to see when you were there; click to jump to that moment.
+      const pinEl = document.createElement('div');
+      pinEl.className = 'hover-pin';
+      pinEl.innerHTML = '<i></i><span></span>';
+      const pin = new maplibregl.Marker({ element: pinEl, anchor: 'center' });
+      let pinShown = false;
+      const hideHover = () => {
+        if (pinShown) pin.remove();
+        pinShown = false;
+        map.getCanvas().style.cursor = '';
+      };
+      const hit = (p: maplibregl.Point, lngLat: maplibregl.LngLat) => {
+        const layers = ['track-hit', 'trip-hit'].filter((l) => map.getLayer(l));
+        if (!layers.length) return null;
+        const feats = map.queryRenderedFeatures(
+          [
+            [p.x - 4, p.y - 4],
+            [p.x + 4, p.y + 4],
+          ],
+          { layers },
+        );
+        if (!feats.length) return null;
+        const st = useApp.getState();
+        // The clip on screen wins over the faint lines of the others.
+        const own = feats.some((f) => f.layer.id === 'track-hit');
+        const id = own ? st.activeId : (feats[0].properties?.id as string | undefined);
+        const file = st.files.find((f) => f.id === id);
+        const g = file?.telemetry?.gps;
+        if (!file || !g) return null;
+        const now = own ? usePlayback.getState().t : NaN;
+        const i = nearestIndex(g, lngLat.lng, lngLat.lat, now);
+        return { file, i, own };
+      };
+      let raf = 0;
+      map.on('mousemove', (e) => {
+        cancelAnimationFrame(raf);
+        raf = requestAnimationFrame(() => {
+          const h = hit(e.point, e.lngLat);
+          if (!h) return hideHover();
+          const tel = h.file.telemetry!;
+          const g = tel.gps!;
+          map.getCanvas().style.cursor = 'pointer';
+          pin.setLngLat([g.lon[h.i], g.lat[h.i]]);
+          (pinEl.lastChild as HTMLElement).textContent = pinLabel(tel, g.t[h.i], h.own ? null : h.file.file.name);
+          if (!pinShown) pin.addTo(map);
+          pinShown = true;
+        });
       });
-      map.on('mouseenter', 'trip-line', () => (map.getCanvas().style.cursor = 'pointer'));
-      map.on('mouseleave', 'trip-line', () => (map.getCanvas().style.cursor = ''));
+      map.getCanvas().addEventListener('mouseleave', hideHover);
+      map.on('click', (e) => {
+        const h = hit(e.point, e.lngLat);
+        if (!h) return;
+        const t = h.file.telemetry!.gps!.t[h.i];
+        if (h.own) player.seek(t);
+        else {
+          usePlayback.setState({ pendingSeek: t });
+          useApp.getState().setActive(h.file.id);
+        }
+        hideHover();
+      });
     }
 
     const ro = new ResizeObserver(() => map.resize());
@@ -454,14 +532,17 @@ export default function TrackMap({ variant, chase = false, active = true }: Prop
       marker.getElement().classList.remove('is-approx');
       const s = sampleAt(tel, t);
       if (!s) return;
-      // In a GPS gap, park the marker on the last real fix rather than gliding across the gap.
+      // Short GPS gaps: glide between the fixes either side. Long ones: wait on
+      // the nearest real fix rather than invent minutes of movement.
       let lat = s.lat;
       let lon = s.lon;
-      if (!s.live) {
+      if (!s.live && s.gap > BRIDGE_GAP) {
         const g = tel.gps;
         const i = Math.max(0, bisect(g.t, t));
-        lat = g.lat[i];
-        lon = g.lon[i];
+        const j = Math.min(g.t.length - 1, i + 1);
+        const k = t - g.t[i] <= g.t[j] - t ? i : j;
+        lat = g.lat[k];
+        lon = g.lon[k];
       }
       marker.setLngLat([lon, lat]).setRotation(s.heading);
       marker.getElement().classList.toggle('is-stale', !s.live);

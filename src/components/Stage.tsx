@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { MAP_STYLES, normalizeStyleId } from '../lib/mapStyles';
 import { player, usePlayback } from '../state/playback';
 import { useActiveFile, useApp } from '../state/store';
 import { Hud, type Rect } from './Hud';
@@ -174,9 +175,10 @@ function useAutoAdvance() {
 
 export function Stage() {
   const view = useApp((s) => s.view);
+  const lightMap = useApp((s) => !MAP_STYLES[normalizeStyleId(s.mapStyle)].dark);
   useAutoAdvance();
   return (
-    <main className={`stage stage--${view}`}>
+    <main className={`stage stage--${view}${lightMap ? ' stage--light-map' : ''}`}>
       <VideoPane />
       <MapPane />
       {view === 'travel' && <TravelInfo />}

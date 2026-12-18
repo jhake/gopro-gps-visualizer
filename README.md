@@ -12,13 +12,19 @@ from a local object URL.
   picture-in-picture video), 3D (terrain chase camera) and Clean (video only).
 - **Travel / dashcam use**: the Travel view and the dashcam stamp show the
   date, local time, coordinates and place name. Load a whole trip at once and
-  the clips play back to back, the other clips' routes are drawn on the map
-  (click one to jump there), and a clip without a GPS fix borrows the
-  position of the nearest clip in time, marked as approximate.
+  the clips play back to back, the other clips' routes are drawn on the map,
+  and a clip without a GPS fix borrows the position of the nearest clip in
+  time, marked as approximate.
+- **Click the map to seek**: point at the route to see when you were there,
+  and click to jump to that moment. Clicking another clip's route opens that
+  clip at that point.
 - **GPS cleanup**: fixes that are 2D, imprecise, below ground or physically
   unreachable from the rest of the track are dropped, so a camera that
   starts recording before it has a lock (or inside a car or building) doesn't
-  draw positions hundreds of kilometres away.
+  draw positions hundreds of kilometres away. Short out-and-back glitches are
+  removed, the rest is smoothed with a Kalman filter (forward and backward
+  pass), and gaps of up to a minute are bridged by moving between the fixes on
+  either side.
 - **Overlay widgets**: speedometer, altitude, grade and climb rate, G-meter,
   artificial horizon, heading tape, mini-map, elevation profile, clock, distance
   and coordinates. You can turn each one on or off, resize the overlay, pick an

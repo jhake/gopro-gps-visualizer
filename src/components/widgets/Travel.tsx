@@ -5,6 +5,7 @@ import type { Telemetry } from '../../telemetry/types';
 
 export function gpsStatus(where: Where, tel: Telemetry | null): { label: string; tone: 'ok' | 'warn' | 'off' } {
   if (where.kind === 'live') return { label: 'GPS', tone: 'ok' };
+  if (where.kind === 'gap' && where.bridged) return { label: 'GPS dropped out briefly · position estimated between fixes', tone: 'warn' };
   if (where.kind === 'gap') return { label: where.age >= 0 ? `No fix · last ${fmtAge(where.age)}` : `No fix yet · first fix ${fmtAge(where.age)}`, tone: 'warn' };
   if (where.kind === 'neighbour') return { label: `No GPS in clip · from ${where.from}, ${fmtAge(where.age)}`, tone: 'warn' };
   if (tel && tel.gpsStats.samples > 0) return { label: 'No GPS fix in this clip', tone: 'off' };

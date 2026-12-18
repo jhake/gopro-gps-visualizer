@@ -1,5 +1,6 @@
 import { parseGpsu, parsePayload, type StreamSample } from './gpmf';
 import { angleDiff, enu, haversine, mercatorX, mercatorY, type Geoid } from './geo';
+import { smoothTrack } from './smooth';
 import type { DerivedSeries, GpsSeries, ImuSeries, Telemetry, TelemetrySummary } from './types';
 
 export interface TimedPayload {
@@ -18,6 +19,8 @@ export interface BuildOptions {
   geoid?: Geoid | null;
   /** Camera clock at the start of the recording, ms since epoch (NaN when unknown). */
   created?: number;
+  /** Smooth positions (default true). */
+  smooth?: boolean;
 }
 
 const G = 9.80665;
@@ -31,6 +34,7 @@ const GPS_EPOCH = Date.UTC(2000, 0, 1);
  */
 const MIN_FIX = 3;
 const MAX_DOP = 10;
+const MAX_ACCEL = 4;
 
 export interface RawFix {
   t: number;
@@ -86,6 +90,13 @@ export function buildTelemetry(payloads: TimedPayload[], opts: BuildOptions): Te
   }
 
   const gps = cleaned.length >= 2 ? toSeries(cleaned) : null;
+  if (gps && opts.smooth !== false) {
+    // Take the sideways wander out of the positions (speed, time and height stay raw).
+    const sm = smoothTrack(gps.t, gps.lat, gps.lon, gps.speed, gps.dop);
+    gps.lat = sm.lat;
+    gps.lon = sm.lon;
+    notes.push('smoothed');
+  }
   const derived = gps ? derive(gps) : null;
   const imu = buildImu(accl, grav);
   const duration = opts.duration || (payloads.length ? payloads[payloads.length - 1].time + payloads[payloads.length - 1].duration : 0);
@@ -222,8 +233,22 @@ function reachable(a: RawFix, b: RawFix): boolean {
   const dt = Math.max(0.1, b.t - a.t);
   const d = haversine(a.lat, a.lon, b.lat, b.lon);
   const vmax = Math.max(45, Math.max(a.speed, b.speed) * 1.3);
-  if (d > vmax * dt + 50) return false;
+  // Fastest you could have gone in between: speed up from one end's speed and
+  // slow down to the other's at a brisk 4 m/s², no faster than vmax. Walking
+  // at both ends of a 10 s gap rules out being half a kilometre away.
+  const peak = Math.min(vmax, (a.speed + b.speed + MAX_ACCEL * dt) / 2);
+  if (d > peak * dt + 50) return false;
   return Math.abs(b.alt - a.alt) <= 30 + 2 * dt;
+}
+
+/**
+ * A few imprecise samples on their own, typically just after the receiver
+ * regains a signal: often a confident-looking position somewhere else.
+ */
+function weak(run: RawFix[]): boolean {
+  if (run[run.length - 1].t - run[0].t >= 2) return false;
+  const dops = run.map((f) => f.dop).sort((x, y) => x - y);
+  return dops[dops.length >> 1] > 5;
 }
 
 /**
@@ -258,7 +283,7 @@ export function cleanFixes(fixes: RawFix[]): RawFix[] {
     )
     .sort((a, b) => a.t - b.t);
 
-  const runs: RawFix[][] = [];
+  let runs: RawFix[][] = [];
   for (const f of ok) {
     const run = runs[runs.length - 1];
     const prev = run?.[run.length - 1];
@@ -267,6 +292,8 @@ export function cleanFixes(fixes: RawFix[]): RawFix[] {
     else runs.push([f]);
   }
   if (!runs.length) return [];
+  // Drop short imprecise bursts, unless that's all there is.
+  if (runs.some((r) => !weak(r))) runs = runs.filter((r) => !weak(r));
 
   let main = 0;
   for (let i = 1; i < runs.length; i++) if (runs[i].length > runs[main].length) main = i;
@@ -289,9 +316,58 @@ export function cleanFixes(fixes: RawFix[]): RawFix[] {
     if (anchorable(r)) anchor = r[0];
   }
 
+  dropExcursions(runs, keep);
+
   const out: RawFix[] = [];
   runs.forEach((r, i) => keep.has(i) && out.push(...r));
   return out;
+}
+
+function medianSpeed(r: RawFix[]): number {
+  const v = r.map((f) => f.speed).sort((a, b) => a - b);
+  return v[v.length >> 1] ?? 0;
+}
+
+/**
+ * A brief stretch (one or a few short runs) that sits far away from the runs
+ * either side of it, when those two agree with each other, is a glitch: going
+ * there and back in the time available would need far more speed than you
+ * were moving at on either side.
+ */
+function dropExcursions(runs: RawFix[][], keep: Set<number>) {
+  const dist = (a: RawFix, b: RawFix) => haversine(a.lat, a.lon, b.lat, b.lon);
+  for (let changed = true; changed; ) {
+    changed = false;
+    const kept = [...keep].sort((a, b) => a - b);
+    search: for (let k1 = 1; k1 < kept.length - 1; k1++) {
+      for (let k2 = k1; k2 < Math.min(kept.length - 1, k1 + 4); k2++) {
+        const first = runs[kept[k1]];
+        const last = runs[kept[k2]];
+        if (last[last.length - 1].t - first[0].t >= 15) break;
+        const pr = runs[kept[k1 - 1]];
+        const nr = runs[kept[k2 + 1]];
+        const p = pr[pr.length - 1];
+        const n = nr[0];
+        const span = n.t - p.t;
+        if (span <= 0) continue;
+        let detour = dist(p, first[0]);
+        for (let k = k1; k <= k2; k++) {
+          const r = runs[kept[k]];
+          detour += dist(r[0], r[r.length - 1]);
+          if (k < k2) detour += dist(r[r.length - 1], runs[kept[k + 1]][0]);
+        }
+        detour += dist(last[last.length - 1], n);
+        const extra = (detour - dist(p, n)) / span;
+        // Typical speed either side (single samples at a run's edge are often junk).
+        const pace = Math.max(medianSpeed(pr.slice(-50)), medianSpeed(nr.slice(0, 50)));
+        if (extra > pace * 2 + 3) {
+          for (let k = k1; k <= k2; k++) keep.delete(kept[k]);
+          changed = true;
+          break search;
+        }
+      }
+    }
+  }
 }
 
 function toSeries(f: RawFix[]): GpsSeries {

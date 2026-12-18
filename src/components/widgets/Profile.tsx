@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useId, useMemo } from 'react';
 import type { Sample } from '../../lib/sample';
 import { fmtDistance, fmtNum, type UnitSet } from '../../lib/units';
 import type { Telemetry } from '../../telemetry/types';
@@ -8,6 +8,8 @@ const H = 64;
 
 /** Elevation-vs-distance strip with the played portion highlighted. */
 export function Profile({ tel, s, u }: { tel: Telemetry; s: Sample | null; u: UnitSet }) {
+  // Ids must be unique per instance: several HUDs can be mounted, some hidden.
+  const uid = useId().replace(/[^\w-]/g, '');
   const geom = useMemo(() => {
     const g = tel.gps;
     const d = tel.derived;
@@ -57,18 +59,18 @@ export function Profile({ tel, s, u }: { tel: Telemetry; s: Sample | null; u: Un
       <div className="w-profile__plot">
       <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-profile__svg">
         <defs>
-          <clipPath id="pf-played">
+          <clipPath id={`pf-played${uid}`}>
             <rect x="0" y="0" width={x} height={H} />
           </clipPath>
-          <linearGradient id="pf-fill" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id={`pf-fill${uid}`} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0" stopColor="var(--accent)" stopOpacity="0.55" />
             <stop offset="1" stopColor="var(--accent)" stopOpacity="0.05" />
           </linearGradient>
         </defs>
         <path d={geom.area} className="pf-area" />
         <path d={geom.line} className="pf-line" vectorEffect="non-scaling-stroke" />
-        <g clipPath="url(#pf-played)">
-          <path d={geom.area} fill="url(#pf-fill)" />
+        <g clipPath={`url(#pf-played${uid})`}>
+          <path d={geom.area} fill={`url(#pf-fill${uid})`} />
           <path d={geom.line} className="pf-line pf-line--played" vectorEffect="non-scaling-stroke" />
         </g>
         <line x1={x} x2={x} y1={0} y2={H} className="pf-cursor" vectorEffect="non-scaling-stroke" />

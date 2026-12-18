@@ -2094,6 +2094,51 @@ kbd {
   border: 1px solid rgba(255, 90, 79, 0.45);
   border-radius: var(--r);
 }
+/* Gauges drawn over a light map need a heavier outline to stay readable. */
+/* Light base maps: white type needs a backing, so each cluster sits on dark glass. */
+.stage--light-map .pane--map .hud {
+  text-shadow: none;
+}
+.stage--light-map .pane--map :is(.hud-tl, .hud-tc, .hud-bl, .hud-bc, .hud-br):not(:empty) {
+  padding: 0.75em 0.95em;
+  background: rgba(12, 13, 15, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+  backdrop-filter: blur(6px);
+}
+.stage--light-map .pane--map .hud-tc:not(:empty) {
+  padding: 0.35em 0.6em 0.15em;
+}
+.hover-pin {
+  position: relative;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.hover-pin i {
+  position: absolute;
+  left: -6px;
+  top: -6px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid #0a0a0a;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.hover-pin span {
+  position: absolute;
+  left: 12px;
+  top: -11px;
+  padding: 3px 7px;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--text);
+  background: rgba(10, 10, 12, 0.92);
+  border: 1px solid var(--line-2);
+  border-radius: 3px;
+}
 .pos-marker.is-approx .pos-marker__dot {
   background: transparent;
   border: 2.5px dashed #ffb020;

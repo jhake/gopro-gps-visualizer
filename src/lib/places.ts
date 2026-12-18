@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 /**
  * Reverse geocoding with OpenStreetMap's Nominatim. Only coordinates are sent,
@@ -163,9 +163,16 @@ export function usePlace(lat: number | undefined, lon: number | undefined, enabl
     return () => clearTimeout(id);
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // While the next cell is being looked up, keep showing the last name if it
+  // was found nearby, so the label doesn't blink as you move along.
+  const last = useRef<{ p: Place; lat: number; lon: number } | null>(null);
   if (!key) return { place: null, loading: false };
   const hit = cache.get(key);
-  return { place: hit?.p ?? null, loading: !hit };
+  if (hit?.p) last.current = { p: hit.p, lat: lat!, lon: lon! };
+  if (hit) return { place: hit.p, loading: false };
+  const l = last.current;
+  const near = l && Math.abs(l.lat - lat!) < 0.015 && Math.abs(l.lon - lon!) < 0.015;
+  return { place: near ? l.p : null, loading: true };
 }
 
 /** "Haeundae-gu, Busan" style one-liner, most specific first. */

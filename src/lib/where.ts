@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { bisect, sampleAt, type Sample } from './sample';
+import { BRIDGE_GAP, bisect, sampleAt, type Sample } from './sample';
 import { usePlayback } from '../state/playback';
 import { useApp, useTelemetry, type LoadedFile, type TimeZoneMode } from '../state/store';
 import type { Telemetry } from '../telemetry/types';
@@ -20,6 +20,8 @@ export interface Where {
   age: number;
   /** For `neighbour`: the clip it came from. */
   from?: string;
+  /** For `gap`: a short gap, position glides between the fixes either side. */
+  bridged?: boolean;
   sample: Sample | null;
 }
 
@@ -34,8 +36,14 @@ export function whereAt(tel: Telemetry | null, t: number, files: LoadedFile[], a
   const g = tel.gps;
   if (s && g) {
     if (s.live) return { kind: 'live', lat: s.lat, lon: s.lon, age: 0, sample: s };
-    // Nearest real fix, not an interpolation across the gap.
     const i = bisect(g.t, t);
+    if (s.gap <= BRIDGE_GAP) {
+      // Short dropout (tunnel, underpass, tall buildings): glide between the fixes.
+      const toPrev = t - g.t[Math.max(0, i)];
+      const toNext = g.t[Math.min(g.t.length - 1, i + 1)] - t;
+      return { kind: 'gap', lat: s.lat, lon: s.lon, age: toPrev <= toNext ? toPrev : -toNext, sample: s, bridged: true };
+    }
+    // Long gap: nearest real fix; gliding across minutes would be made up.
     const before = i >= 0 ? i : -1;
     const after = Math.min(g.t.length - 1, i + 1);
     const useBefore = before >= 0 && (t - g.t[before] <= g.t[after] - t || after === before);

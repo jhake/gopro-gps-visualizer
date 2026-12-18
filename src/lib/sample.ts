@@ -1,9 +1,14 @@
 import { angleDiff } from '../telemetry/geo';
 import type { Telemetry } from '../telemetry/types';
 
+/** GPS gaps up to this long are bridged by gliding between the fixes on either side. */
+export const BRIDGE_GAP = 60;
+
 export interface Sample {
   /** False before the first or after the last fix, or across a gap. */
   live: boolean;
+  /** Length of the GPS gap we're in, seconds (0 when live; Infinity before the first / after the last fix). */
+  gap: number;
   idx: number;
   lat: number;
   lon: number;
@@ -50,21 +55,28 @@ export function sampleAt(tel: Telemetry | null, t: number): Sample | null {
   let i = bisect(g.t, t);
   let f = 0;
   let live = true;
+  let gap = 0;
   if (i < 0) {
     i = 0;
     live = t > g.t[0] - 1.5;
+    if (!live) gap = Infinity;
   } else if (i >= n - 1) {
     i = n - 1;
     live = t < g.t[n - 1] + 1.5;
+    if (!live) gap = Infinity;
   } else {
     const span = g.t[i + 1] - g.t[i];
     f = span > 0 ? (t - g.t[i]) / span : 0;
-    if (span > 3) live = false;
+    if (span > 3) {
+      live = false;
+      gap = span;
+    }
   }
   const j = Math.min(n - 1, i + 1);
   const L = (a: ArrayLike<number>) => lerp(a[i], a[j], f);
   return {
     live,
+    gap,
     idx: i,
     lat: L(g.lat),
     lon: L(g.lon),
